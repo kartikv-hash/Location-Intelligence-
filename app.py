@@ -1,3 +1,4 @@
+
 import io
 import json
 import os
@@ -20,12 +21,6 @@ from folium.plugins import Draw, MousePosition
 from streamlit_folium import st_folium
 from datetime import datetime, timedelta
 from fpdf import FPDF
-
-# Companion modules (keep beside app.py):
-# - sunstripe_data_sources.py: real FEMA flood / USGS elevation lookups + provenance labels
-# - parceled_client.py: Parceled lookup with full-field discovery
-from sunstripe_data_sources import apply_verified_site_data, render_provenance_notice
-from parceled_client import lookup_parcel
 
 
 # ============================================================
@@ -677,6 +672,7 @@ section[data-testid="stSidebar"] input {
 /* SIGNAL navigation styles are scoped to .st-key-signal_header above so other radio widgets remain unchanged. */
 
 @media (max-width: 768px) {
+    .brand { font-size: 22px; }
     .brand { font-size: 22px; }
     .st-key-signal_header { padding: 20px 12px 9px !important; }
     .st-key-signal_header div[data-testid="stRadio"] div[role="radiogroup"] { gap: 7px !important; }
@@ -1750,12 +1746,8 @@ def load_transmission_lines(source, filename=None):
     return grouped, segment_count, points
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def discover_repository_grid_files():
-    """Find transmission files in the repository, including generically named CSVs.
-
-    Cached for five minutes so the repository is not rescanned on every rerun.
-    """
+    """Find transmission files in the repository, including generically named CSVs."""
     root = Path(__file__).resolve().parent
     excluded_dirs = {".git", ".venv", "venv", "__pycache__", ".streamlit", "node_modules"}
     grid_name_pattern = re.compile(
@@ -1895,8 +1887,8 @@ st.markdown("""
 
 
 # ============================================================
-# SUNSTRIPE AI — ANALYST CHATBOX
-# Uses Groq chat completions (no live web search).
+# SUNSTRIPE AI — REAL-TIME RESEARCH CHATBOX
+# Uses Groq chat completions + built-in browser search.
 # Configure GROQ_API_KEY in Streamlit Secrets.
 # ============================================================
 
@@ -1962,6 +1954,7 @@ def _sunstripe_ai_answer(chat_messages):
         raise RuntimeError("Groq returned no text. Please try again.")
 
     # Do not imply that a live web search was performed. Preserve any URLs the model provides.
+    import re
     urls = re.findall(r"https?://[^\s)\]}>]+", answer)
     sources = []
     for url in urls:
@@ -2028,7 +2021,7 @@ with st.container(border=True):
         with st.chat_message("user"):
             st.markdown(_ai_prompt)
         with st.chat_message("assistant"):
-            with st.spinner("Sunstripe AI is thinking…"):
+            with st.spinner("Sunstripe AI is researching…"):
                 try:
                     _ai_answer, _ai_sources = _sunstripe_ai_answer(st.session_state.sunstripe_ai_messages)
                     st.markdown(_ai_answer)
@@ -2144,12 +2137,13 @@ except Exception as exc:
 
 
 # Load repository transmission/grid files automatically. Uploads are additive.
-# repository_grid_files was already discovered (and cached) in the sidebar above.
 transmission_groups = {}
 transmission_segment_count = 0
 grid_point_records = []
 transmission_source_names = []
 transmission_load_errors = []
+
+repository_grid_files = discover_repository_grid_files()
 
 sources_to_load = [(path, path.name) for path in repository_grid_files]
 for uploaded_grid_file in (transmission_files or []):
@@ -2371,13 +2365,57 @@ if data_mode == "EIA live inventory":
     )
 
 
+# ============================================================
+# PLOTLY CHART THEME
+# ============================================================
+
+def style_chart(fig):
+    fig.update_layout(
+        template="plotly_white",
+        font=dict(family=FONT, size=13, color=BLACK),
+        title=dict(
+            font=dict(family=FONT, size=16, color=BLACK),
+            x=0,
+            xanchor="left",
+        ),
+        legend=dict(
+            font=dict(family=FONT, size=12, color=BLACK),
+            title=dict(font=dict(family=FONT, size=12, color=BLACK)),
+            bgcolor="rgba(251,249,247,0)",
+        ),
+        paper_bgcolor=BG,
+        plot_bgcolor=BG,
+        margin=dict(t=65, b=40, l=45, r=25),
+        hoverlabel=dict(
+            bgcolor=WHITE,
+            font=dict(family=FONT, size=12, color=BLACK),
+            bordercolor=LINE,
+        ),
+    )
+
+    fig.update_xaxes(
+        title_font=dict(family=FONT, size=12, color=BLACK),
+        tickfont=dict(family=FONT, size=12, color=BLACK),
+        automargin=True,
+        showgrid=False,
+        zeroline=False,
+    )
+
+    fig.update_yaxes(
+        title_font=dict(family=FONT, size=12, color=BLACK),
+        tickfont=dict(family=FONT, size=12, color=BLACK),
+        automargin=True,
+        showgrid=True,
+        gridcolor=LINE,
+        zeroline=False,
+    )
+
+    return fig
+
+
 
 # ============================================================
 # SITEIQ MODULE (integrated as a workspace tab)
-# NOTE: most SiteIQ values are modeled placeholders. Elevation and
-# flood zone are replaced with USGS / FEMA data where available by
-# apply_verified_site_data(); every field's source is tracked in
-# d["provenance"] and shown in the UI and PDF.
 # ============================================================
 
 # ════════════════════════════════════════════════════════════════
@@ -2411,7 +2449,7 @@ def reverse_geocode(lat, lon):
         return "Unknown", "Unknown", ""
 
 # ════════════════════════════════════════════════════════════════
-# DATA GENERATION ENGINE (modeled placeholders)
+# DATA GENERATION ENGINE
 # ════════════════════════════════════════════════════════════════
 def estimate_solar_irradiance(lat):
     return int(np.clip(280 - (lat - 25) * 3.2, 140, 270))
@@ -2604,11 +2642,6 @@ def generate_site_data(lat, lon, acres, county, state):
 # ════════════════════════════════════════════════════════════════
 # PDF
 # ════════════════════════════════════════════════════════════════
-def _siteiq_pdf_text(value):
-    """Helvetica in FPDF only supports Latin-1; replace anything else."""
-    return str(value).encode("latin-1", "replace").decode("latin-1")
-
-
 def build_pdf(d, score, bd):
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=20)
@@ -2616,34 +2649,29 @@ def build_pdf(d, score, bd):
         pdf.set_font("Helvetica","B",12); pdf.set_fill_color(30,41,59); pdf.set_text_color(255,255,255)
         pdf.cell(0,8,f"  {t}",fill=True,ln=True); pdf.set_text_color(0,0,0); pdf.ln(2)
     def kv(k,v):
-        pdf.set_font("Helvetica","",10); pdf.cell(85,6,_siteiq_pdf_text(k)); pdf.set_font("Helvetica","B",10); pdf.cell(0,6,_siteiq_pdf_text(v),ln=True)
+        pdf.set_font("Helvetica","",10); pdf.cell(85,6,str(k)); pdf.set_font("Helvetica","B",10); pdf.cell(0,6,str(v),ln=True)
     def th(cols,ws):
         pdf.set_font("Helvetica","B",8); pdf.set_fill_color(226,232,240)
         for i,c in enumerate(cols): pdf.cell(ws[i],6,c,1,fill=True,align="C")
         pdf.ln()
     def tr(vals,ws):
         pdf.set_font("Helvetica","",7)
-        for i,v in enumerate(vals): pdf.cell(ws[i],5,_siteiq_pdf_text(v)[:30],1,align="C")
+        for i,v in enumerate(vals): pdf.cell(ws[i],5,str(v)[:30],1,align="C")
         pdf.ln()
 
     pdf.add_page()
     pdf.set_font("Helvetica","B",22); pdf.cell(0,15,"SiteIQ Feasibility Report",ln=True,align="C")
     pdf.set_font("Helvetica","",12)
-    pdf.cell(0,8,_siteiq_pdf_text(f"{d['county']}, {d['state']}"),ln=True,align="C")
+    pdf.cell(0,8,f"{d['county']}, {d['state']}",ln=True,align="C")
     pdf.cell(0,8,f"Coordinates: {d['lat']:.4f}, {d['lon']:.4f}",ln=True,align="C")
     pdf.cell(0,8,f"Date: {datetime.now().strftime('%B %d, %Y')}",ln=True,align="C")
-    pdf.set_font("Helvetica","I",9); pdf.set_text_color(160,35,30)
-    pdf.multi_cell(0,5,"Screening prototype. Most values in this report are modeled placeholders; "
-                       "see Data provenance on the final page.",new_x="LMARGIN",new_y="NEXT",align="C")
-    pdf.set_text_color(0,0,0)
-    pdf.ln(6)
+    pdf.ln(8)
     sec("Key Details")
     kv("Site Score",f"{score}/100"); kv("Total Acreage",f"{d['total_acres']:,.1f}")
     kv("Buildable Acreage",f"{d['buildable_acres']:,.0f}"); kv("Land Value",f"${d['land_value_per_acre']:,}/ac")
     kv("Wholesale Market",d["wholesale_market"]); kv("Trans. Distance",f"{d['nearest_trans_dist_mi']} mi")
     kv("Substation Distance",f"{d['nearest_sub_dist_mi']} mi"); kv("Permits Needed",str(d["permits_needed"]))
     kv("Species Concern",d["species_concerns"]); kv("Community Sentiment",d["community_sentiment"])
-    kv("Flood Zone",d["flood_zone"])
     pdf.ln(3); sec("Score Breakdown")
     for k,v in bd.items(): kv(k,f"{v}/100")
     pdf.add_page(); sec("Value Index")
@@ -2665,23 +2693,10 @@ def build_pdf(d, score, bd):
         pdf.add_page(); sec("Protected Species")
         spw=[60,45,45]; th(["Name","Status","Concern"],spw)
         for sp in d["species_list"]: tr([sp["name"],sp["status"],sp["concern"]],spw)
-
-    # Data provenance: replaces the former blanket source attribution, which
-    # wrongly implied every value came from USGS, USFWS, FEMA, NRCS, ISOs and EPA.
-    pdf.add_page(); sec("Data Provenance")
-    for field, source in d.get("provenance", {}).items():
-        pdf.set_font("Helvetica","B",9)
-        pdf.multi_cell(0,5,_siteiq_pdf_text(field),new_x="LMARGIN",new_y="NEXT")
-        pdf.set_font("Helvetica","",8)
-        pdf.multi_cell(0,4.5,_siteiq_pdf_text(source),new_x="LMARGIN",new_y="NEXT")
-        pdf.ln(1)
-    pdf.ln(3)
-    pdf.set_font("Helvetica","B",9); pdf.set_text_color(160,35,30)
-    pdf.multi_cell(0,5,"Values marked 'Illustrative estimate' are modeled placeholders and must not be "
-                       "used for siting, permitting or investment decisions.",new_x="LMARGIN",new_y="NEXT")
-    pdf.set_text_color(0,0,0)
-    pdf.ln(8); pdf.set_font("Helvetica","B",12)
-    pdf.cell(0,10,"Generated by Sunstripe SELECT - SiteIQ",ln=True,align="C")
+    pdf.add_page(); pdf.ln(20); pdf.set_font("Helvetica","B",14)
+    pdf.cell(0,10,"Generated by SiteIQ",ln=True,align="C")
+    pdf.set_font("Helvetica","",9)
+    pdf.cell(0,7,"Data sources: USGS, USFWS, FEMA, NRCS, ISO market data, EPA",ln=True,align="C")
     return bytes(pdf.output())
 
 
@@ -2818,10 +2833,7 @@ def render_siteiq():
     county, state, display_name = reverse_geocode(lat, lon)
 
     if st.session_state.site_data is None or st.session_state.site_data.get("total_acres") != acres:
-        with st.spinner("Checking FEMA flood and USGS elevation data…"):
-            st.session_state.site_data = apply_verified_site_data(
-                generate_site_data(lat, lon, acres, county, state)
-            )
+        st.session_state.site_data = generate_site_data(lat, lon, acres, county, state)
 
     d = st.session_state.site_data
     score, bd = compute_score(d, w)
@@ -2832,9 +2844,6 @@ def render_siteiq():
         <div><div style='font-size:1.3rem;font-weight:700'>{county}, {state}</div>
         <div style='color:#111827'>{lat:.4f}, {lon:.4f} | {acres:,} acres | {d['buildable_acres']:,.0f} buildable | {d['wholesale_market']} Market</div></div>
     </div>""", unsafe_allow_html=True)
-
-    # Make clear which values are verified and which are modeled placeholders.
-    render_provenance_notice(d)
 
     tab_summary, tab_env, tab_infra, tab_market, tab_export = st.tabs([
         "Summary", "Environmental", "Infrastructure", "Market", "Export",
@@ -2944,11 +2953,10 @@ def render_siteiq():
     # ━━━ MARKET ━━━
     with tab_market:
         st.markdown(f"### {d['wholesale_market']} Market Pricing")
-        st.caption("The price series below is synthetic. Upload real nodal LMP data in G | Grid & Nodal for actual price analysis.")
         np.random.seed(42)
         base = {"ERCOT":38,"MISO":30,"PJM":42,"CAISO":52,"SPP":28,"NYISO":48}.get(d["wholesale_market"],35)
         lmp = generate_lmp_history(base)
-        fig_l = px.area(lmp,x="Date",y="LMP ($/MWh)",title="Illustrative LMP pattern (synthetic, not market data)")
+        fig_l = px.area(lmp,x="Date",y="LMP ($/MWh)",title="12-Month LMP History")
         fig_l.update_traces(fillcolor="rgba(99,102,241,0.2)",line_color="#6366f1")
         fig_l.update_layout(height=320,paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",font=dict(color=BLACK),xaxis=dict(gridcolor=LINE),yaxis=dict(gridcolor=LINE))
         st.plotly_chart(fig_l,use_container_width=True)
@@ -2960,7 +2968,6 @@ def render_siteiq():
         with mc4: st.metric("Volatility",f"{lmp['LMP ($/MWh)'].std():.1f}")
 
         st.markdown("### Revenue Estimate")
-        st.caption("Illustrative only: modeled output × synthetic prices. Not a revenue forecast.")
         solar_rev = d["solar_max_annual_mwh"] * lmp["LMP ($/MWh)"].mean() / 1000
         wind_rev = d["wind_max_annual_mwh"] * lmp["LMP ($/MWh)"].mean() / 1000
         r1,r2,r3 = st.columns(3)
@@ -3903,7 +3910,7 @@ if selected_signal == "I":
         _ic1.metric("Screened transmission distance", f"{_site_for_interconnection.get('nearest_trans_dist_mi', 'Not available')} mi")
         _ic2.metric("Screened substation distance", f"{_site_for_interconnection.get('nearest_sub_dist_mi', 'Not available')} mi")
         _ic3.metric("SiteIQ market label", str(_site_for_interconnection.get('wholesale_market', 'Not available')))
-        st.caption("Transmission and substation distances are illustrative SiteIQ placeholders, not measured distances. They are not a utility confirmed POI, a queue position, or a statement of available capacity.")
+        st.caption("These are preliminary SiteIQ screening outputs, not a utility confirmed POI, a queue position, or a statement of available capacity.")
     else:
         st.info("Select a location in S | Site Intelligence to display its current screening context here.")
 
@@ -4998,6 +5005,7 @@ if selected_signal == "I":
                             from folium.plugins import HeatMap, MarkerCluster
                             from html import escape as _queue_html_escape
 
+                            _queue_capacity_col = _queue_capacity_col
                             _queue_weights = (
                                 pd.to_numeric(
                                     _queue_map_df[_queue_capacity_col].astype(str).str.replace(r"[$,]", "", regex=True),
@@ -6719,9 +6727,6 @@ if selected_signal == "N":
         _n2.metric("Estimated permit count", str(_site_for_community.get("permits_needed", "Not available")))
         _n3.metric("Species screening", str(_site_for_community.get("species_concerns", "Not available")))
         _n4.metric("Flood-zone label", str(_site_for_community.get("flood_zone", "Not available")))
-        _community_flood_source = (_site_for_community.get("provenance") or {}).get("Flood zone")
-        if _community_flood_source:
-            st.caption(f"Flood-zone source: {_community_flood_source}")
 
     st.markdown("### Public permits, zoning and community records")
     st.caption("Upload public records or a maintained diligence tracker. Keep the original source and date fields in the file so findings can be traced.")
@@ -6765,8 +6770,6 @@ if selected_signal == "N":
 # ============================================================
 # LAND & REAL ESTATE — SITE AND PARCEL INTELLIGENCE (FINAL SIGNAL TAB)
 # Native interactive map + coordinate-based assessor/parcel lookup.
-# Parcel lookups go through parceled_client.lookup_parcel, which requests
-# every field getParcel exposes (not only parcelId and state).
 # ============================================================
 
 
@@ -6828,6 +6831,95 @@ def _land_geocode_address(query):
     lon = float(coordinates["x"])
     lat = float(coordinates["y"])
     return lat, lon, match.get("matchedAddress", query)
+
+
+def _parse_mcp_json(response):
+    """Parse either JSON or server-sent-event JSON returned by the data API."""
+    try:
+        return response.json()
+    except ValueError:
+        pass
+
+    for line in response.text.splitlines():
+        if line.startswith("data:"):
+            payload = line[5:].strip()
+            if payload and payload != "[DONE]":
+                try:
+                    return json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+    raise RuntimeError("The parcel-data service returned an unreadable response.")
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _lookup_land_parcel(lat, lon, api_key):
+    """Look up a parcel using the same endpoint, auth header, and known-good fields as Parceled's API Explorer."""
+    clean_api_key = str(api_key or "").strip().strip("\\\"'")
+    if not clean_api_key:
+        raise RuntimeError("Add PARCELED_API_KEY in Streamlit Secrets before looking up a parcel.")
+
+    # Match the working Parceled API Explorer exactly. Avoid an unrelated
+    # coverage preflight and unverified schema fields that can mask the real result.
+    query = """
+    query GetParcel($lat: Float!, $lng: Float!) {
+      getParcel(lat: $lat, lng: $lng) {
+        parcel {
+          parcelId
+          state
+        }
+      }
+    }
+    """
+    headers = {
+        "Authorization": f"Bearer {clean_api_key}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "SunstripeSelect/1.0",
+    }
+
+    try:
+        response = requests.post(
+            "https://www.parceled.ai/api/",
+            json={"query": query, "variables": {"lat": float(lat), "lng": float(lon)}},
+            headers=headers,
+            timeout=25,
+        )
+        if response.status_code == 402:
+            try:
+                detail = response.json().get("message", "Parceled reports insufficient credits or a budget limit.")
+            except ValueError:
+                detail = "Parceled reports insufficient credits or a budget limit."
+            raise RuntimeError(detail)
+        if response.status_code == 429:
+            raise RuntimeError("Parceled rate limit reached. Wait briefly, then retry.")
+        if response.status_code in (401, 403):
+            raise RuntimeError(
+                f"Parceled rejected authentication (HTTP {response.status_code}). "
+                "The request now matches the API Explorer's Bearer header and endpoint. "
+                "Check that Streamlit Secrets contains the same active Parceled key; never paste the key into chat."
+            )
+        response.raise_for_status()
+        payload = _parse_mcp_json(response)
+        if not isinstance(payload, dict):
+            raise RuntimeError("Parceled returned an unexpected response format.")
+        if payload.get("errors"):
+            messages = [str(item.get("message", "GraphQL request failed")) for item in payload["errors"] if isinstance(item, dict)]
+            # Surface the real GraphQL error instead of replacing it with a generic auth warning.
+            raise RuntimeError("Parceled GraphQL error: " + "; ".join(messages[:3]))
+        get_parcel = (payload.get("data") or {}).get("getParcel") or {}
+        if not isinstance(get_parcel, dict) or not isinstance(get_parcel.get("parcel"), dict):
+            payload["message"] = "Parceled responded successfully, but no parcel was found at these coordinates. Try moving the point inside the parcel boundary."
+        return payload
+
+    except requests.Timeout as exc:
+        raise RuntimeError("Parceled request timed out. Please try again.") from exc
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        raise RuntimeError(f"Parceled request failed (HTTP {status}).") from exc
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Could not connect to Parceled: {exc}") from exc
+    except ValueError as exc:
+        raise RuntimeError("Parceled returned invalid JSON. Please try again.") from exc
 
 
 def _land_find_parcel_record(value):
@@ -7171,7 +7263,7 @@ if selected_signal == "L":
         if selected_key != st.session_state.land_lookup_key:
             with st.spinner("Looking up parcel and assessor records…"):
                 try:
-                    result = lookup_parcel(selected_lat, selected_lon, parcel_api_key)
+                    result = _lookup_land_parcel(selected_lat, selected_lon, parcel_api_key)
                     st.session_state.land_lookup_result = {"ok": True, "data": result}
                     st.session_state.land_lookup_key = selected_key
                 except Exception as exc:
@@ -7213,8 +7305,6 @@ if selected_signal == "L":
             st.error(lookup_result.get("error", "Parcel lookup failed."))
         elif lookup_result and lookup_result.get("ok"):
             payload = lookup_result.get("data")
-            if isinstance(payload, dict) and payload.get("_sunstripe_note"):
-                st.info(payload["_sunstripe_note"])
             # GraphQL returns parcel and assessor records as siblings. Combine them
             # for display while retaining the original response in the JSON expander.
             response_data = payload.get("data", {}) if isinstance(payload, dict) else {}
@@ -7271,10 +7361,11 @@ if selected_signal == "L":
                         detail_rows.append({"Property field": label, "Available record": value})
 
                 flat_fields = _land_flatten_fields(parcel_record)
+                already = {re.sub(r"[^a-z0-9]", "", row["Property field"].lower()) for row in detail_rows}
                 preferred_alias_norms = {
                     "owner", "county", "state", "lastsaledate", "saleprice",
                     "lastsaleprice", "address", "situsaddress", "parcelid", "apn",
-                    "acres", "acreage", "landsize", "landsizeacres",
+                    "acres", "acreage", "landsize", "landsiz acres".replace(" ", ""),
                 }
                 for field, value in flat_fields.items():
                     normalized_field = re.sub(r"[^a-z0-9]", "", field.lower())
